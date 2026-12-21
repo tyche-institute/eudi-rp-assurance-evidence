@@ -10,11 +10,25 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-REFERENCE_RETURN = (
-    ROOT
-    / "real-stack-adapters/independent-reproducer-v0.2-candidate/results"
-    / "tyche-controlled-reference-2026-08-12"
-)
+KIT = ROOT / "real-stack-adapters/independent-reproducer-v0.2-candidate"
+REFERENCE_RETURN = KIT / "results/tyche-controlled-reference-2026-08-12"
+# Returns supplied by other controllers: directory name -> SHA-256 of its RETURN-SHA256SUMS.
+INDEPENDENT_RETURNS = {
+    "khaklin-independent-2026-10-14": (
+        "a21ce570db1f681b13a05326f1e6da5aef9ea093046c4950720c569cd35af95b"
+    ),
+}
+# What a run itself determines. All other fields of a return follow from the pins and the kit.
+RUN_FIELDS = {"receipt_id", "execution", "observations", "evidence_files"}
+OBSERVED_FIELDS = {"observed_verdict", "comparison", "raw_reason", "normalized_reason"}
+RUN_SUMMARY_FIELDS = {
+    "controller",
+    "in_scope_mismatches",
+    "independent_run_package",
+    "rows",
+    "status",
+}
+RUN_ENVIRONMENT_FIELDS = {"architecture", "kernel", "os", "python"}
 
 
 def run(*command: str, cwd: Path = ROOT) -> str:
@@ -67,6 +81,114 @@ def verify_nested_manifest(directory: Path, manifest_name: str = "SHA256SUMS") -
             raise SystemExit(
                 f"FAIL: nested hash mismatch: {directory.relative_to(ROOT)}/{relative}"
             )
+
+
+def read_receipts(directory: Path) -> dict[str, dict]:
+    receipts = {}
+    for path in sorted((directory / "receipts").glob("*.json")):
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        receipts[receipt["adapter_id"]] = receipt
+    return receipts
+
+
+def differing(expected: dict, observed: dict) -> list[str]:
+    def text(record: dict, key: str) -> str | None:
+        return json.dumps(record[key], sort_keys=True) if key in record else None
+
+    return sorted(
+        key
+        for key in expected.keys() | observed.keys()
+        if text(expected, key) != text(observed, key)
+    )
+
+
+def fixed_part(receipt: dict) -> dict:
+    fixed = {key: value for key, value in receipt.items() if key not in RUN_FIELDS}
+    fixed["evidence_files"] = [item["path"] for item in receipt["evidence_files"]]
+    fixed["observations"] = [
+        {key: value for key, value in item.items() if key not in OBSERVED_FIELDS}
+        for item in receipt["observations"]
+    ]
+    return fixed
+
+
+def verify_receipt_ids(directory: Path) -> None:
+    for adapter, receipt in read_receipts(directory).items():
+        executed_at = receipt["execution"]["executed_at"]
+        expected = f"urn:tyche:eudi:provenance:{adapter}:independent-return:{executed_at}"
+        if receipt["receipt_id"] != expected:
+            raise SystemExit(f"FAIL: receipt_id does not fit the run: {directory.name}: {adapter}")
+
+
+def verify_against_reference(directory: Path) -> None:
+    """Compare with the reference return every field that does not depend on the run."""
+    for name, run_fields in (
+        ("return-summary.json", RUN_SUMMARY_FIELDS),
+        ("environment.json", RUN_ENVIRONMENT_FIELDS),
+    ):
+        expected, observed = (
+            {
+                key: value
+                for key, value in json.loads((root / name).read_text(encoding="utf-8")).items()
+                if key not in run_fields
+            }
+            for root in (REFERENCE_RETURN, directory)
+        )
+        changed = differing(expected, observed)
+        if changed:
+            raise SystemExit(
+                f"FAIL: {name} differs from the reference return: "
+                f"{directory.name}: {', '.join(changed)}"
+            )
+    reference, received = read_receipts(REFERENCE_RETURN), read_receipts(directory)
+    if set(reference) != set(received):
+        raise SystemExit(f"FAIL: receipts of other entry points: {directory.name}")
+    for adapter, expected in reference.items():
+        observed = received[adapter]
+        changed = differing(fixed_part(expected), fixed_part(observed))
+        if changed:
+            raise SystemExit(
+                f"FAIL: receipt fields differ from the reference return: "
+                f"{directory.name}: {adapter}: {', '.join(changed)}"
+            )
+        for left, right in zip(expected["observations"], observed["observations"]):
+            if (
+                left["observed_verdict"] == right["observed_verdict"]
+                and left["normalized_reason"] != right["normalized_reason"]
+            ):
+                raise SystemExit(
+                    f"FAIL: normalized reason differs for an equal verdict: "
+                    f"{directory.name}: {adapter}: {right['case_id']}"
+                )
+
+
+def verify_independent_returns(actual: set[Path]) -> None:
+    results = (KIT / "results").relative_to(ROOT)
+    recorded: dict[str, set[str]] = {}
+    for path in actual:
+        if results in path.parents and path.parent != results:
+            name, *rest = path.relative_to(results).parts
+            recorded.setdefault(name, set()).add("/".join(rest))
+    recorded.pop(REFERENCE_RETURN.name, None)
+    if set(recorded) != set(INDEPENDENT_RETURNS):
+        raise SystemExit(f"FAIL: unexpected set of independent returns: {sorted(recorded)}")
+    for name, manifest_digest in INDEPENDENT_RETURNS.items():
+        directory = KIT / "results" / name
+        manifest = directory / "RETURN-SHA256SUMS"
+        if sha256(manifest) != manifest_digest:
+            raise SystemExit(f"FAIL: independent return changed since intake: {name}")
+        listed = {
+            line.split("  ", 1)[1]
+            for line in manifest.read_text(encoding="utf-8").splitlines()
+        }
+        if recorded[name] != listed | {manifest.name}:
+            raise SystemExit(f"FAIL: files of an independent return differ from its list: {name}")
+        run("bash", str(KIT / "verify-return.sh"), str(directory))
+        verify_receipt_ids(directory)
+        verify_against_reference(directory)
+        summary = json.loads((directory / "return-summary.json").read_text(encoding="utf-8"))
+        if summary["independent_run_package"] is not True:
+            raise SystemExit(f"FAIL: return does not declare independence: {name}")
 
 
 def verify_privacy(actual: set[Path]) -> None:
@@ -122,11 +244,12 @@ def main() -> int:
     ):
         verify_nested_manifest(ROOT / relative)
 
-    kit = ROOT / "real-stack-adapters/independent-reproducer-v0.2-candidate"
     # Invoke through Bash so verification also works after extraction tools that
     # conservatively discard executable bits from ZIP entries.
-    run("bash", str(kit / "verify-return.sh"), str(REFERENCE_RETURN))
-    run(sys.executable, str(kit / "test-verifier-semantics.py"), str(REFERENCE_RETURN))
+    run("bash", str(KIT / "verify-return.sh"), str(REFERENCE_RETURN))
+    run(sys.executable, str(KIT / "test-verifier-semantics.py"), str(REFERENCE_RETURN))
+    verify_receipt_ids(REFERENCE_RETURN)
+    verify_independent_returns(actual)
 
     summary = json.loads(
         (REFERENCE_RETURN / "return-summary.json").read_text(encoding="utf-8")
@@ -149,14 +272,14 @@ def main() -> int:
 
     verify_privacy(actual)
     print(json.dumps({
-        "status": "PASS_PUBLIC_RELEASE_V0_2_0",
+        "status": "PASS_PUBLIC_RELEASE_V0_2_1",
         "files": len(actual),
         "decision_scope_observations": 18,
         "reference_return_observations": 12,
         "valid_rule_omission_mutants_killed": 51,
         "tampered_evidence_rejected": True,
         "oracle_disagreement_representable": True,
-        "independent_executions": 0,
+        "independent_executions": len(INDEPENDENT_RETURNS),
         "public_release_modified": False,
     }, indent=2, sort_keys=True))
     return 0

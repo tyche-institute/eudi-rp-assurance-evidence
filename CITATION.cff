@@ -2,12 +2,12 @@ cff-version: 1.2.0
 message: "If you use this evidence packet, please cite it and the associated article."
 title: "EUDI RP Assurance Evidence"
 type: software
-version: 0.2.0
-date-released: 2026-08-12
+version: 0.2.1
+date-released: 2026-12-21
 authors:
   - family-names: Sokolov
     given-names: Anton
-affiliation: Tyche Institute
+    affiliation: Tyche Institute
 repository-code: "https://github.com/tyche-institute/eudi-rp-assurance-evidence"
 license: MIT
 keywords:
